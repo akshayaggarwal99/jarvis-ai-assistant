@@ -6,6 +6,7 @@ class AudioRecorder: NSObject, ObservableObject {
     private var audioEngine: AVAudioEngine?
     private var inputNode: AVAudioInputNode?
     private var audioConverter: AVAudioConverter?
+    private var tapInstalled = false
 
     @Published var isRecording = false
     @Published var isProcessing = false
@@ -19,7 +20,7 @@ class AudioRecorder: NSObject, ObservableObject {
         super.init()
     }
 
-    private func setupAudioSession() {
+    private func setupAudioSession() -> Bool {
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(
@@ -29,9 +30,11 @@ class AudioRecorder: NSObject, ObservableObject {
             print(
                 "[AudioRecorder] Audio session setup successful. Preferred: 16000, Actual: \(session.sampleRate)"
             )
+            return true
         } catch {
             print("[AudioRecorder] Failed to setup audio session: \(error)")
             onError?("Audio session failed: \(error.localizedDescription)")
+            return false
         }
     }
 
@@ -68,12 +71,11 @@ class AudioRecorder: NSObject, ObservableObject {
     private func startRecordingInternal() {
         print("[AudioRecorder] Starting recording (AVAudioEngine)...")
 
-        setupAudioSession()
-
-        // Tear down existing
-        if audioEngine?.isRunning == true {
-            audioEngine?.stop()
-        }
+        guard !isRecording else { return }
+        cleanupEngine()
+        guard setupAudioSession() else { return }
+        permissionDenied = false
+        accumulatedData = Data()
 
         // Create new engine
         audioEngine = AVAudioEngine()
@@ -82,7 +84,13 @@ class AudioRecorder: NSObject, ObservableObject {
         inputNode = audioEngine.inputNode
 
         // Get hardware format
-        let inputFormat = inputNode!.outputFormat(forBus: 0)
+        guard let inputNode = inputNode else { return }
+        let inputFormat = inputNode.outputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            cleanupEngine()
+            onError?("No usable microphone input format.")
+            return
+        }
 
         // Define target format: 16kHz, 1 channel, PCM Int16
         // Deepgram prefers this format.
@@ -95,16 +103,22 @@ class AudioRecorder: NSObject, ObservableObject {
         }
 
         // Setup Converter
-        audioConverter = AVAudioConverter(from: inputFormat, to: recordingFormat)
+        guard let converter = AVAudioConverter(from: inputFormat, to: recordingFormat) else {
+            cleanupEngine()
+            onError?("Unable to initialize audio converter.")
+            return
+        }
+        audioConverter = converter
 
         // Install Tap
         // Buffer size is a hint. 1024 frames @ 44.1k is ~23ms.
-        inputNode!.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) {
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) {
             [weak self] (buffer, time) in
             guard let self = self else { return }
             self.processAudioBuffer(buffer)
         }
 
+        tapInstalled = true
         do {
             try audioEngine.start()
             DispatchQueue.main.async {
@@ -137,7 +151,8 @@ class AudioRecorder: NSObject, ObservableObject {
 
     private func cleanupEngine() {
         audioEngine?.stop()
-        inputNode?.removeTap(onBus: 0)
+        if tapInstalled { inputNode?.removeTap(onBus: 0) }
+        tapInstalled = false
         audioEngine = nil
         inputNode = nil
         audioConverter = nil
@@ -152,7 +167,7 @@ class AudioRecorder: NSObject, ObservableObject {
         // Calculate output buffer size
         // input frames * (outputRate / inputRate)
         let ratio = converter.outputFormat.sampleRate / converter.inputFormat.sampleRate
-        let capacity = UInt32(Double(buffer.frameCapacity) * ratio)
+        let capacity = max(1, UInt32(ceil(Double(buffer.frameLength) * ratio)))
 
         guard
             let outputBuffer = AVAudioPCMBuffer(
@@ -162,7 +177,13 @@ class AudioRecorder: NSObject, ObservableObject {
         var error: NSError? = nil
 
         // Input block for converter
-        let inputBlock: AVAudioConverterInputBlock = { inNumPackets, outStatus in
+        var supplied = false
+        let inputBlock: AVAudioConverterInputBlock = { _, outStatus in
+            guard !supplied else {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            supplied = true
             outStatus.pointee = .haveData
             return buffer
         }
@@ -197,6 +218,10 @@ class AudioRecorder: NSObject, ObservableObject {
 extension Data {
     init(buffer: AVAudioPCMBuffer) {
         let audioBuffer = buffer.audioBufferList.pointee.mBuffers
-        self.init(bytes: audioBuffer.mData!, count: Int(audioBuffer.mDataByteSize))
+        if let bytes = audioBuffer.mData {
+            self.init(bytes: bytes, count: Int(audioBuffer.mDataByteSize))
+        } else {
+            self.init()
+        }
     }
 }
