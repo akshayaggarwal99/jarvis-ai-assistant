@@ -1,4 +1,7 @@
 import SwiftUI
+import Speech
+import AVFoundation
+import Combine
 
 // MARK: - Jarvis Logo Shape (from SVG)
 struct JarvisLogo: Shape {
@@ -77,6 +80,7 @@ struct ContentView: View {
     @State private var customPrompt: String = ""
     @State private var isPulsing: Bool = false
     @State private var showSetup: Bool = false
+    @State private var showVoiceConversation = false
     @State private var showPromptEditor: Bool = false
     
     @Environment(\.colorScheme) var colorScheme
@@ -132,6 +136,11 @@ struct ContentView: View {
                 heroSection
                     .padding(.top, 16)
                 
+                Button { showVoiceConversation = true } label: {
+                    Label("Voice conversation", systemImage: "waveform.circle.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!isConfigured)
                 // Custom Prompt (collapsible)
                 promptSection
                 
@@ -150,6 +159,9 @@ struct ContentView: View {
             .padding(.bottom, 40)
         }
         .background(Color(UIColor.systemGroupedBackground))
+        .fullScreenCover(isPresented: $showVoiceConversation) {
+            VoiceConversationView(apiKey: apiKey)
+        }
         .onAppear {
             loadSettings()
         }
@@ -479,5 +491,247 @@ struct APIInputField: View {
 struct ContentView_Previews: PreviewProvider {
     static var previews: some View {
         ContentView()
+    }
+}
+
+
+// MARK: - Voice conversation (foreground, turn-based)
+private struct VoiceTurn: Identifiable {
+    let id = UUID()
+    let speaker: String
+    let text: String
+}
+
+private final class VoiceConversation: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
+    @Published private(set) var status = "Ready"
+    @Published private(set) var listening = false
+    @Published private(set) var busy = false
+    @Published private(set) var turns: [VoiceTurn] = []
+    private let recognizer = SFSpeechRecognizer()
+    private let engine = AVAudioEngine()
+    private let speaker = AVSpeechSynthesizer()
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var task: SFSpeechRecognitionTask?
+    private var network: URLSessionDataTask?
+    private var tapInstalled = false
+    private var generation = UUID()
+    private var transcript = ""
+
+    override init() {
+        super.init()
+        speaker.delegate = self
+    }
+
+    func start() {
+        guard !busy, !listening else { return }
+        busy = true
+        status = "Requesting access"
+        let token = UUID()
+        generation = token
+        SFSpeechRecognizer.requestAuthorization { [weak self] authorization in
+            DispatchQueue.main.async {
+                guard let self = self, self.generation == token else { return }
+                guard authorization == .authorized else {
+                    self.fail("Speech recognition permission is required.")
+                    return
+                }
+                AVAudioApplication.requestRecordPermission { granted in
+                    DispatchQueue.main.async {
+                        guard self.generation == token else { return }
+                        guard granted else {
+                            self.fail("Microphone permission is required.")
+                            return
+                        }
+                        self.beginCapture(token)
+                    }
+                }
+            }
+        }
+    }
+
+    private func beginCapture(_ token: UUID) {
+        guard let recognizer = recognizer, recognizer.isAvailable,
+              recognizer.supportsOnDeviceRecognition else {
+            fail("On-device speech recognition is unavailable for your language.")
+            return
+        }
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker])
+            try session.setActive(true)
+            let input = engine.inputNode
+            let format = input.outputFormat(forBus: 0)
+            guard format.sampleRate > 0, format.channelCount > 0 else {
+                fail("No microphone input available.")
+                return
+            }
+            let request = SFSpeechAudioBufferRecognitionRequest()
+            request.requiresOnDeviceRecognition = true
+            request.shouldReportPartialResults = true
+            self.request = request
+            transcript = ""
+            input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+                request.append(buffer)
+            }
+            tapInstalled = true
+            task = recognizer.recognitionTask(with: request) { [weak self] result, error in
+                DispatchQueue.main.async {
+                    guard let self = self, self.generation == token, self.listening else { return }
+                    if let result = result { self.transcript = result.bestTranscription.formattedString }
+                    if error != nil && self.transcript.isEmpty {
+                        self.fail("Speech recognition failed. Try again.")
+                    }
+                }
+            }
+            engine.prepare()
+            try engine.start()
+            busy = false
+            listening = true
+            status = "Listening"
+        } catch {
+            fail("Could not start microphone.")
+        }
+    }
+
+    private func stopCapture() {
+        listening = false
+        engine.stop()
+        if tapInstalled { engine.inputNode.removeTap(onBus: 0) }
+        tapInstalled = false
+        request?.endAudio()
+        task?.cancel()
+        task = nil
+        request = nil
+    }
+
+    func send(apiKey: String) {
+        guard listening else { return }
+        let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        stopCapture()
+        guard !text.isEmpty else { fail("No speech detected. Try again."); return }
+        guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            fail("Configure a Gemini API key first.")
+            return
+        }
+        turns.append(VoiceTurn(speaker: "You", text: text))
+        busy = true
+        status = "Thinking"
+        let token = UUID()
+        generation = token
+        let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent")!
+        var req = URLRequest(url: url, timeoutInterval: 30)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        let contents = turns.suffix(12).map { turn in
+            ["role": turn.speaker == "You" ? "user" : "model",
+             "parts": [["text": turn.text]]] as [String: Any]
+        }
+        do {
+            req.httpBody = try JSONSerialization.data(withJSONObject: [
+                "contents": contents,
+                "systemInstruction": ["parts": [["text": "You are Jarvis, a helpful voice assistant. Give concise spoken answers."]]],
+                "generationConfig": ["maxOutputTokens": 512]
+            ])
+        } catch { fail("Could not prepare request."); return }
+        network = URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+            DispatchQueue.main.async {
+                guard let self = self, self.generation == token else { return }
+                self.network = nil
+                guard error == nil, let http = response as? HTTPURLResponse,
+                      (200..<300).contains(http.statusCode), let data = data,
+                      let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                      let candidates = json["candidates"] as? [[String: Any]],
+                      let content = candidates.first?["content"] as? [String: Any],
+                      let parts = content["parts"] as? [[String: Any]] else {
+                    self.fail("Gemini request failed. Check your key and connection.")
+                    return
+                }
+                let answer = parts.compactMap { $0["text"] as? String }.joined(separator: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !answer.isEmpty else { self.fail("No response received."); return }
+                self.turns.append(VoiceTurn(speaker: "Jarvis", text: answer))
+                self.status = "Speaking"
+                self.speaker.speak(AVSpeechUtterance(string: answer))
+            }
+        }
+        network?.resume()
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.status == "Speaking" else { return }
+            self.busy = false
+            self.status = "Ready"
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+
+    private func fail(_ message: String) {
+        end()
+        status = message
+    }
+
+    func end() {
+        generation = UUID()
+        stopCapture()
+        network?.cancel()
+        network = nil
+        speaker.stopSpeaking(at: .immediate)
+        busy = false
+        status = "Ready"
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+}
+
+private struct VoiceConversationView: View {
+    let apiKey: String
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var conversation = VoiceConversation()
+    @State private var showTranscript = false
+
+    var body: some View {
+        VStack(spacing: 24) {
+            Text("Jarvis Voice").font(.title2.bold())
+            Text("On-device speech recognition. Your transcript is sent to Gemini when you submit a turn.")
+                .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            Spacer()
+            ZStack {
+                Circle().fill(Color.blue.opacity(0.15)).frame(width: 200, height: 200)
+                Circle().fill(Color.blue).frame(width: 156, height: 156)
+                Image(systemName: conversation.listening ? "waveform" : "mic.fill")
+                    .font(.system(size: 52)).foregroundStyle(.white)
+            }.accessibilityHidden(true)
+            Text(conversation.status).multilineTextAlignment(.center)
+            Spacer()
+            Button {
+                if conversation.listening { conversation.send(apiKey: apiKey) }
+                else { conversation.start() }
+            } label: {
+                Label(conversation.listening ? "Send voice turn" : "Start speaking",
+                      systemImage: conversation.listening ? "stop.circle.fill" : "mic.circle.fill")
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(conversation.busy)
+            Button("Transcript (\(conversation.turns.count))") { showTranscript = true }
+                .font(.footnote)
+            Button("End call", role: .destructive) { conversation.end(); dismiss() }
+        }
+        .padding(28)
+        .sheet(isPresented: $showTranscript) {
+            NavigationStack {
+                List(conversation.turns) { turn in
+                    VStack(alignment: .leading) {
+                        Text(turn.speaker).font(.caption.bold())
+                        Text(turn.text)
+                    }
+                }.navigationTitle("Transcript")
+            }
+        }
+        .onDisappear { conversation.end() }
+        .onChange(of: scenePhase) { phase in
+            if phase != .active { conversation.end() }
+        }
     }
 }

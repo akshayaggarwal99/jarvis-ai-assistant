@@ -4,5 +4,7 @@
 <dict>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Jarvis needs microphone access to transcribe your speech into text.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Jarvis uses on-device speech recognition for voice conversations.</string>
 </dict>
 </plist>
