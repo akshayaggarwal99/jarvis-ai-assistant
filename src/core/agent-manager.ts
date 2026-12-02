@@ -3,6 +3,9 @@ import { UnifiedAgent } from "../agents/unified-agent";
 import { LLMProvider } from "../core/llm-provider";
 import { OllamaProvider } from "../core/providers/ollama-provider";
 import { GeminiProvider } from "../core/providers/gemini-provider";
+import { HuggingFaceProvider } from "./providers/huggingface-provider";
+import { AppSettingsService } from "../services/app-settings-service";
+import { getEnv } from "../config/env";
 
 /**
  * Global agent manager - initializes once at app startup and keeps agent in memory
@@ -45,6 +48,11 @@ class AgentManager {
           ollamaSettings.ollamaUrl || 'http://127.0.0.1:11434',
           ollamaSettings.ollamaModel || 'llama3.2:latest'
         );
+      } else if (getEnv('JARVIS_LLM_PROVIDER') === 'huggingface') {
+        const token = getEnv('HF_TOKEN') || '';
+        const model = getEnv('HF_MODEL') || '';
+        provider = new HuggingFaceProvider(token, model,
+          () => AppSettingsService.getInstance().getSettings().privacyConsentGiven === true);
       } else if (geminiKey) {
         console.log(`[DEBUG] AgentManager: Creating GeminiProvider`);
         Logger.info('💎 Initializing with Gemini provider...');
