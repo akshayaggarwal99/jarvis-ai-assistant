@@ -203,3 +203,16 @@ Or just use it and tell one friend. That's enough.
 <p align="center">
   <sub>MIT License — do whatever you want with it.</sub>
 </p>
+
+
+### Experimental Hugging Face assistant provider
+
+For development, explicitly configure the main-process environment before launching Jarvis:
+
+```sh
+export JARVIS_LLM_PROVIDER=huggingface
+export HF_MODEL='organization/model'
+# Set HF_TOKEN securely in your shell environment (never commit it).
+```
+
+Choose a chat model available from https://huggingface.co/docs/inference-providers and provide an inference-enabled Hugging Face token. Enable existing third-party processing consent. Restart Jarvis after changing configuration. Requests are sent to the Hugging Face Inference Providers router and may incur charges. Existing Ollama selection takes precedence. This experimental provider handles text-only UnifiedAgent requests; transcription, dictation post-processing, native tools, true token streaming, settings UI and standalone initialization without other configured keys are not included. Do not store tokens in tracked files.
